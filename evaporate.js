@@ -1154,18 +1154,21 @@
     var file = this.file;
     this.stopped = true;
     file.setStatus(CANCELED);
-    // Settle the scheduled parts so the normal queue cleanup releases each slot once.
-    file.partsToUpload = file.partsInProcess.slice();
-    file.partsInProcess.forEach(function (number) {
-      var part = file.s3Parts[number].awsRequest;
-      clearInterval(part.stalledInterval);
-      // Calling abort on a completed XHR suppresses its load event and HTTP receipt.
-      if (part.currentXhr && part.currentXhr.readyState === 4) part.currentXhr = null;
-      part.abort();
-      part.started.resolve();
-      part.awsDeferred.reject(reason);
-    });
-    this.cleanup = (this.started ? this.post('abort', {}) : Promise.resolve()).then(function () {
+    var self = this;
+    this.cleanup = Promise.resolve().then(function () {
+      // Settle only scheduled parts. An abort may invoke progress callbacks that cancel again.
+      file.partsToUpload = file.partsInProcess.slice();
+      file.partsInProcess.forEach(function (number) {
+        var part = file.s3Parts[number].awsRequest;
+        clearInterval(part.stalledInterval);
+        // Calling abort on a completed XHR suppresses its load event and HTTP receipt.
+        if (part.currentXhr && part.currentXhr.readyState === 4) part.currentXhr = null;
+        part.abort();
+        part.started.resolve();
+        part.awsDeferred.reject(reason);
+      });
+      if (self.started) return self.post('abort', {});
+    }).then(function () {
       file.setStatus(ABORTED);
       file.cancelled();
     });

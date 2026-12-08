@@ -205,3 +205,44 @@ test('unsupported pause and resume reject without changing the endpoint session'
     assert.match(error, new RegExp(method));
   }
 });
+
+test('a progress callback can repeat cancellation during part cleanup', { timeout: 10000 }, async t => {
+  const signing = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const calls = [];
+  const page = await openUploader(t, (path) => {
+    calls.push(path);
+    if (path === '/api/start') return { key, uploadId: 'upload' };
+    if (path === '/api/sign') {
+      signing.resolve();
+      return release.promise;
+    }
+    return {};
+  });
+  try {
+    await page.evaluate(name => {
+      let id;
+      window.cancelCount = 0;
+      window.addResult = uploader.add({
+        name, file: new File(['part'], name),
+        started(fileId) { id = fileId; },
+        progress() {
+          if (window.cancelling && !window.repeated) {
+            window.repeated = true;
+            window.otherCancel = uploader.cancel(id);
+          }
+        },
+        cancelled() { window.cancelCount++; }
+      }).then(() => 'completed', () => 'rejected');
+    }, filename);
+    await signing.promise;
+    const result = await page.evaluate(async () => {
+      window.cancelling = true;
+      await uploader.cancel();
+      await window.otherCancel;
+      return [await window.addResult, window.repeated, window.cancelCount];
+    });
+    assert.deepEqual(result, ['rejected', true, 1]);
+    assert.deepEqual(calls, ['/api/start', '/api/sign', '/api/abort']);
+  } finally { release.resolve({urls: []}); }
+});
