@@ -1,10 +1,83 @@
 Evaporate
 =========
 
-[![Build Status](https://travis-ci.org/bikeath1337/EvaporateJS.svg?branch=master)](https://travis-ci.org/bikeath1337/EvaporateJS)
-[![Code Climate](https://codeclimate.com/github/TTLabs/EvaporateJS/badges/gpa.svg)](https://codeclimate.com/github/TTLabs/EvaporateJS)
+[![Tests](https://github.com/AndrewHYi/EvaporateJS/actions/workflows/test.yml/badge.svg?branch=fargate-presigned)](https://github.com/AndrewHYi/EvaporateJS/actions/workflows/test.yml)
 
-## File Upload API for AWS S3
+This fork of EvaporateJS 2.1.4 adds `multipartEndpoint` for servers that issue a separate presigned URL for each S3 part. The package ships the patched `evaporate.js` with zero runtime dependencies. Its default configuration continues to use the upstream signer. [Upstream 2.1.4](https://github.com/TTLabs/EvaporateJS/tree/2.1.4)
+
+## Install the fork
+
+Replace `FULL_COMMIT_SHA` with the full SHA of a reviewed fork commit containing `multipartEndpoint`. The installed package is named `evaporate`.
+
+```sh
+npm install 'git+https://github.com/AndrewHYi/EvaporateJS.git#FULL_COMMIT_SHA'
+```
+
+Import `evaporate` in your bundle or load the installed `evaporate.js` directly as a browser script. The script exposes `window.Evaporate`.
+
+## Upload with presigned URLs
+
+```javascript
+const Evaporate = require('evaporate');
+
+async function upload(file, cancelButton, progressBar) {
+  const uploader = await Evaporate.create({
+    multipartEndpoint: '/api/uploads',
+    partSize: 6 * 1024 * 1024,
+    maxConcurrentParts: 5,
+    logging: false
+  });
+
+  let id;
+  const cancel = () => uploader.cancel(id);
+  try {
+    return await uploader.add({
+      name: file.name,
+      file,
+      started(fileId) {
+        id = fileId;
+        cancelButton.addEventListener('click', cancel);
+      },
+      progress(fraction) { progressBar.value = fraction; }
+    });
+  } finally {
+    cancelButton.removeEventListener('click', cancel);
+  }
+}
+```
+
+`add()` resolves to the server-assigned object key. The optional `complete(xhr, key, stats)` callback receives the native XHR from the completion POST. Set the progress element's maximum to 1.
+
+### Implement the endpoint
+
+The browser sends same-origin JSON POSTs under `multipartEndpoint`. The server authenticates each request, selects the bucket and key, and signs the data-plane PUTs. Each file has a stable `requestId` across its lifecycle.
+
+| Path | JSON request fields | Successful JSON response |
+| --- | --- | --- |
+| `/start` | `requestId`, original `name`, file `size`, `partSize` | `{ "uploadId": "...", "key": "..." }` |
+| `/sign` | `requestId`, `uploadId`, `key`, `partNumbers: [1]` | `{ "urls": [{ "partNumber": 1, "url": "...", "checksumSHA256": "..." }] }` |
+| `/complete` | `requestId`, `uploadId`, `key`, ordered `parts` each containing `partNumber` and `etag` | `{ "key": "..." }` |
+| `/abort` | `requestId`, `uploadId`, `key` (or `requestId` and `name` while start is unacknowledged) | `{}` |
+
+Each sign request asks for one part. The browser sends its binary slice to the exact URL with native XHR. A descriptor can include a base64 `checksumSHA256` that the browser copies to the `x-amz-checksum-sha256` header. The bucket's CORS policy must permit the app origin, the PUT method, and that header when used. Expose `ETag` so the client can retain its quoting in the completion manifest.
+
+Bind each request ID and assigned key to the authenticated caller. Make start, complete, and abort idempotent so an interrupted response can be reconciled. Abort must also handle a cancellation that arrives before start. A refreshed part URL can carry a fresh checksum. Keep presigned URLs out of logs.
+
+Presigned mode supports starting a file, reporting progress, completing it and cancelling it within the current browser session. Reloading the page or restarting the browser loses the client's upload state. Resuming after a restart would require an endpoint that lists uploaded parts. The pause, resume and object-reuse features documented below describe the upstream signer mode.
+
+## Development
+
+With Node 22, run the upstream AVA suite and the Chromium transport tests from a fresh checkout.
+
+```sh
+npm ci --ignore-scripts
+npx playwright install chromium
+npm test
+```
+
+`npm run test:upstream` runs the unchanged upstream tests. `npm run test:presigned` exercises the browser library against local HTTP servers with native XHR. The test servers simulate the application and S3 responses.
+
+## Upstream file upload API for AWS S3
 
 Evaporate is a javascript library for uploading files from a browser to
 AWS S3, using parallel S3's multipart uploads with MD5 checksum support
@@ -39,12 +112,12 @@ New Features in v2.0.5:
 
 To migrate to v2.0, [follow these instructions](https://github.com/TTLabs/EvaporateJS/wiki/Migrating-from-v1-to-v2).
 
-## Installation
+## Install upstream 2.1.4 from npm
 
-Evaporate is published as a Node module:
+The original upstream package is available separately on the npm registry.
 
 ```bash
-$ npm install evaporate
+npm install evaporate@2.1.4
 ```
 
 Otherwise, include it in your HTML:
@@ -53,7 +126,7 @@ Otherwise, include it in your HTML:
 <script language="javascript" type="text/javascript" src="../evaporate.js"></script>
 ```
 
-## Example
+## Upstream signer example
 
 ```javascript
 require('crypto');
@@ -93,7 +166,7 @@ return Evaporate.create(config)
 See more examples on [wiki](https://github.com/TTLabs/EvaporateJS/wiki/Examples).
 
 
-## API documentation
+## Upstream API documentation
 
 - [#create()](https://github.com/TTLabs/EvaporateJS/wiki/Evaporate.create())
 - [#add()](https://github.com/TTLabs/EvaporateJS/wiki/Evaporate.prototype.add())

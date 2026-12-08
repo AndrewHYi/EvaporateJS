@@ -1,4 +1,4 @@
-/*Copyright (c) 2016, TT Labs, Inc.
+/*! Copyright (c) 2016, TT Labs, Inc.
  All rights reserved.
 
  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
@@ -29,6 +29,7 @@
       ETAG_OF_0_LENGTH_BLOB = '"d41d8cd98f00b204e9800998ecf8427e"',
       PARTS_MONITOR_INTERVAL_MS = 2 * 60 * 1000,
       IMMUTABLE_OPTIONS = [
+        'multipartEndpoint',
         'maxConcurrentParts',
         'logging',
         'cloudfront',
@@ -194,8 +195,8 @@
     }
   };
   Evaporate.prototype.fileCleanup = function (fileUpload) {
-    removeAtIndex(this.queuedFiles, fileUpload);
-    if (removeAtIndex(this.filesInProcess, fileUpload)) {
+    var wasQueued = removeAtIndex(this.queuedFiles, fileUpload);
+    if (removeAtIndex(this.filesInProcess, fileUpload) && !(fileUpload.multipart && wasQueued)) {
       this.evaporatingCnt(-1);
     }
     fileUpload.done();
@@ -270,7 +271,7 @@
           .then(
               function () {
                 self.fileCleanup(fileUpload);
-                resolve(decodeURIComponent(fileUpload.name));
+                resolve(fileUpload.multipart ? fileUpload.multipart.key : decodeURIComponent(fileUpload.name));
               },
               function (reason) {
                 self.fileCleanup(fileUpload);
@@ -288,7 +289,7 @@
     for (var key in this.pendingFiles) {
       if (this.pendingFiles.hasOwnProperty(key)) {
         var file = this.pendingFiles[key];
-        if (ACTIVE_STATUSES.indexOf(file.status) > -1) {
+        if (ACTIVE_STATUSES.indexOf(file.status) > -1 || (file.multipart && file.status === CANCELED)) {
           promises.push(file.stop());
         }
       }
@@ -308,6 +309,7 @@
     return Promise.all(promise);
   };
   Evaporate.prototype.pause = function (id, options) {
+    if (this.config.multipartEndpoint) return Promise.reject(new Error('Presigned multipart uploads do not support pause'));
     options = options || {};
     var force = typeof options.force === 'undefined' ? false : options.force;
     return typeof id === 'undefined' ? this._pauseAll(force) : this._pauseOne(id, force);
@@ -344,6 +346,7 @@
     removeAtIndex(this.queuedFiles, fileUpload);
   };
   Evaporate.prototype.resume = function (id) {
+    if (this.config.multipartEndpoint) return Promise.reject(new Error('Presigned multipart uploads do not support resume'));
     return typeof id === 'undefined' ? this._resumeAll() : this._resumeOne(id);
   };
   Evaporate.prototype._resumeAll = function () {
@@ -408,6 +411,19 @@
       }
     }
 
+    if (typeof this.config.multipartEndpoint !== 'undefined') {
+      try {
+        var endpoint = new URL(this.config.multipartEndpoint, window.location.href);
+        if (typeof this.config.multipartEndpoint !== 'string' || !this.config.multipartEndpoint ||
+            endpoint.origin !== window.location.origin || !/^https?:$/.test(endpoint.protocol) ||
+            endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+          return 'multipartEndpoint must be a same-origin HTTP endpoint';
+        }
+        this.config.multipartEndpoint = endpoint.href.replace(/\/+$/, '');
+      } catch (error) { return 'Invalid multipartEndpoint'; }
+      return true;
+    }
+
     if (!this.config.signerUrl && typeof this.config.customAuthMethod !== 'function') {
       return "Option signerUrl is required unless customAuthMethod is present.";
     }
@@ -456,7 +472,8 @@
 
     extend(this, file);
 
-    this.id = decodeURIComponent(this.con.bucket + '/' + this.name);
+    if (con.multipartEndpoint) this.multipart = new PresignedMultipart(this);
+    this.id = this.multipart ? this.multipart.identity.requestId : decodeURIComponent(this.con.bucket + '/' + this.name);
 
     this.signParams = con.signParams;
   }
@@ -568,6 +585,11 @@
       return this.consumeSlots();
     }
 
+    if (this.multipart) {
+      this.multipart.run().then(this.deferredCompletion.resolve, this.deferredCompletion.reject);
+      return;
+    }
+
     var awsKey = this.name;
 
     this.getUnfinishedFileUpload();
@@ -603,6 +625,14 @@
     this.completeUpload().then(this.deferredCompletion.resolve);
   };
   FileUpload.prototype.stop = function () {
+    if (this.multipart) {
+      if (this.multipart.completing || this.status === COMPLETE) return this.deferredCompletion.promise;
+      var completion = this.deferredCompletion, reason = new Error('User aborted the upload');
+      return this.multipart.abort(reason).then(function () { completion.reject(reason); }, function (error) {
+        completion.reject(error);
+        throw error;
+      });
+    }
     l.d('stopping FileUpload ', this.id);
     this.setStatus(CANCELED);
     this.info('Canceling uploads...');
@@ -1007,6 +1037,141 @@
   };
 
 
+  // The server owns multipart identity and SigV4 credentials in this opt-in mode.
+  // FileUpload still schedules and slices parts; PutPart handles XHR progress and ETags.
+  function PresignedMultipart(fileUpload) {
+    this.file = fileUpload;
+    var bytes = window.crypto.getRandomValues(new Uint8Array(16));
+    this.identity = {
+      requestId: Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''),
+      name: fileUpload.con.encodeFilename ? decodeURIComponent(fileUpload.name) : fileUpload.name
+    };
+  }
+  PresignedMultipart.prototype.post = function (action, fields) {
+    var self = this;
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', self.file.con.multipartEndpoint + '/' + action);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      function failed() {
+        var error = new Error('Multipart ' + action + ' returned HTTP ' + xhr.status);
+        error.status = xhr.status;
+        reject(error);
+      }
+      xhr.onload = function () {
+        if (xhr.status < 200 || xhr.status >= 300) return failed();
+        try { resolve({ data: JSON.parse(xhr.responseText), xhr: xhr }); }
+        catch (cause) {
+          var error = new Error('Invalid multipart ' + action + ' response');
+          error.invalidResponse = true;
+          reject(error);
+        }
+      };
+      xhr.onerror = xhr.onabort = failed;
+      xhr.send(JSON.stringify(extend(extend({}, self.identity), fields)));
+    });
+  };
+  function retryableStatus(status) {
+    return status === 0 || status === 408 || status === 429 || status >= 500;
+  }
+  PresignedMultipart.prototype.run = function () {
+    var self = this, file = this.file;
+    if (this.stopped) return Promise.reject(new Error('Upload stopped'));
+    this.started = true;
+    return this.post('start', {size: file.sizeBytes, partSize: file.con.partSize})
+      .then(function (reply) {
+        if (self.stopped) throw new Error('Upload stopped');
+        var data = reply.data;
+        if (!data || typeof data.key !== 'string' || !data.key || typeof data.uploadId !== 'string' || !data.uploadId) {
+          throw new Error('Invalid multipart identity');
+        }
+        self.key = data.key;
+        self.identity = {requestId: self.identity.requestId, key: data.key, uploadId: data.uploadId};
+        file.uploadId = data.uploadId;
+        file.uploadInitiated(data.uploadId);
+        return file.uploadParts();
+      })
+      .then(function () {
+        if (self.stopped) throw new Error('Upload stopped');
+        var parts = file.s3Parts.slice(1).map(function (part) { return {partNumber: part.partNumber, etag: part.eTag}; });
+        self.completing = true;
+        return self.post('complete', {parts: parts}).catch(function (error) {
+          if (retryableStatus(error.status) || error.invalidResponse) return self.post('complete', {parts: parts});
+          throw error;
+        });
+      })
+      .then(function (reply) {
+        if (!reply.data || reply.data.key !== self.key) throw new Error('Unexpected completion key');
+        file.setStatus(COMPLETE);
+        file.onProgress();
+        file.complete(reply.xhr, self.key, file.progessStats());
+      })
+      .catch(function (error) {
+        if (file.status === COMPLETE) throw error;
+        return self.abort(error).then(function () { throw error; });
+      });
+  };
+  PresignedMultipart.prototype.put = function (part) {
+    var self = this;
+    return this.post('sign', {partNumbers: [part.partNumber]}).then(function (reply) {
+      if (self.stopped || part.errorExceptionStatus()) return;
+      var urls = reply.data && reply.data.urls, descriptor = urls && urls[0];
+      if (!Array.isArray(urls) || urls.length !== 1 || !descriptor || descriptor.partNumber !== part.partNumber ||
+          typeof descriptor.url !== 'string' || !/^https?:\/\//i.test(descriptor.url) ||
+          (descriptor.checksumSHA256 !== undefined &&
+            (typeof descriptor.checksumSHA256 !== 'string' || !descriptor.checksumSHA256))) {
+        throw new Error('Invalid signed part');
+      }
+      var target = new URL(descriptor.url);
+      if (target.username || target.password || target.hash ||
+          (window.location.protocol === 'https:' && target.protocol !== 'https:')) {
+        throw new Error('Invalid signed part URL');
+      }
+      return part.sendRequestToAWS(descriptor).then(function () {
+        if (self.stopped) return;
+        if (!part.currentXhr.getResponseHeader('ETag')) throw new Error('Missing part ETag');
+        part.success();
+      });
+    }).catch(function (error) {
+      clearInterval(part.stalledInterval);
+      if (self.stopped || part.errorExceptionStatus()) return;
+      var status = part.currentXhr ? part.currentXhr.status : error.status;
+      var expired = status === 403 && part.currentXhr &&
+        /<Code>(RequestExpired|ExpiredToken)<\/Code>|<Message>Request has expired<\/Message>/.test(part.currentXhr.responseText);
+      if (!part.retriedPresigned && (expired || retryableStatus(status))) {
+        part.retriedPresigned = true;
+        part.currentXhr = null;
+        part.resetLoadedBytes();
+        self.file.warn('Retrying part ' + part.partNumber);
+        return part.delaySend();
+      }
+      // Keep signing details and S3 response bodies out of application errors.
+      self.abort(new Error('Part ' + part.partNumber + ' failed')).catch(function () {});
+    });
+  };
+  PresignedMultipart.prototype.abort = function (reason) {
+    if (this.cleanup) return this.cleanup;
+    var file = this.file;
+    this.stopped = true;
+    file.setStatus(CANCELED);
+    // Settle the scheduled parts so the normal queue cleanup releases each slot once.
+    file.partsToUpload = file.partsInProcess.slice();
+    file.partsInProcess.forEach(function (number) {
+      var part = file.s3Parts[number].awsRequest;
+      clearInterval(part.stalledInterval);
+      // Calling abort on a completed XHR suppresses its load event and HTTP receipt.
+      if (part.currentXhr && part.currentXhr.readyState === 4) part.currentXhr = null;
+      part.abort();
+      part.started.resolve();
+      part.awsDeferred.reject(reason);
+    });
+    this.cleanup = (this.started ? this.post('abort', {}) : Promise.resolve()).then(function () {
+      file.setStatus(ABORTED);
+      file.cancelled();
+    });
+    return this.cleanup;
+  };
+
   function SignedS3AWSRequest(fileUpload, request) {
     this.fileUpload = fileUpload;
     this.con = fileUpload.con;
@@ -1015,6 +1180,10 @@
     this.awsDeferred = defer();
     this.started = defer();
 
+    if (fileUpload.multipart) {
+      this.request = request;
+      return;
+    }
     this.awsUrl = awsUrl(this.con);
     this.awsHost = uri(this.awsUrl).hostname;
 
@@ -1099,20 +1268,13 @@
       resolve(payload);
     });
   };
-  SignedS3AWSRequest.prototype.sendRequestToAWS = function () {
+  SignedS3AWSRequest.prototype.sendRequestToAWS = function (descriptor) {
     var self = this;
     return new Promise( function (resolve, reject) {
       var xhr = new XMLHttpRequest();
       self.currentXhr = xhr;
 
-      var url = [self.awsUrl, self.getPath(), self.request.path].join(""),
-          all_headers = {};
-
-      if (self.request.query_string) {
-        url += self.request.query_string;
-      }
-      extend(all_headers, self.request.not_signed_headers);
-      extend(all_headers, self.request.x_amz_headers);
+      var url = descriptor ? descriptor.url : [self.awsUrl, self.getPath(), self.request.path, self.request.query_string || ''].join('');
 
       xhr.onreadystatechange = function () {
         if (xhr.readyState === 4) {
@@ -1133,23 +1295,12 @@
       };
 
       xhr.open(self.request.method, url);
-      xhr.setRequestHeader('Authorization', self.signer.authorizationString());
-
-      for (var key in all_headers) {
-        if (all_headers.hasOwnProperty(key)) {
-          xhr.setRequestHeader(key, all_headers[key]);
-        }
+      if (descriptor) {
+        if (descriptor.checksumSHA256 !== undefined) xhr.setRequestHeader('x-amz-checksum-sha256', descriptor.checksumSHA256);
+      } else {
+        self.setSigningHeaders(xhr);
       }
 
-      self.signer.setHeaders(xhr);
-
-      if (self.request.contentType) {
-        xhr.setRequestHeader('Content-Type', self.request.contentType);
-      }
-
-      if (self.request.md5_digest) {
-        xhr.setRequestHeader('Content-MD5', self.request.md5_digest);
-      }
       xhr.onerror = function (xhr) {
         var reason = xhr.responseText ? getAwsResponse(xhr) : 'transport error';
         reject(reason);
@@ -1165,9 +1316,30 @@
       setTimeout(function () { // We have to delay here or Safari will hang
         self.started.resolve('request sent ' + self.request.step);
       }, 20);
-      self.signer.payload = null;
+      if (self.signer) self.signer.payload = null;
       self.payloadPromise = undefined;
     });
+  };
+  SignedS3AWSRequest.prototype.setSigningHeaders = function (xhr) {
+    var all_headers = {};
+    extend(all_headers, this.request.not_signed_headers);
+    extend(all_headers, this.request.x_amz_headers);
+    xhr.setRequestHeader('Authorization', this.signer.authorizationString());
+    for (var key in all_headers) {
+      if (all_headers.hasOwnProperty(key)) {
+        xhr.setRequestHeader(key, all_headers[key]);
+      }
+    }
+
+    this.signer.setHeaders(xhr);
+
+    if (this.request.contentType) {
+      xhr.setRequestHeader('Content-Type', this.request.contentType);
+    }
+
+    if (this.request.md5_digest) {
+      xhr.setRequestHeader('Content-MD5', this.request.md5_digest);
+    }
   };
   //see: http://docs.amazonwebservices.com/AmazonS3/latest/dev/RESTAuthentication.html#ConstructingTheAuthenticationHeader
   SignedS3AWSRequest.prototype.authorize = function () {
@@ -1400,10 +1572,10 @@
       }
     });
   };
-  PutPart.prototype.sendRequestToAWS = function () {
+  PutPart.prototype.sendRequestToAWS = function (descriptor) {
     this.stalledInterval = setInterval(this.stalledPartMonitor(), PARTS_MONITOR_INTERVAL_MS);
     this.stalledPartMonitor();
-    return SignedS3AWSRequest.prototype.sendRequestToAWS.call(this);
+    return SignedS3AWSRequest.prototype.sendRequestToAWS.call(this, descriptor);
   };
   PutPart.prototype.send = function () {
     if (this.part.status !== COMPLETE &&
@@ -1414,6 +1586,8 @@
       this.part.status = EVAPORATING;
       this.attempts += 1;
       this.part.loadedBytesPrevious = null;
+
+      if (this.fileUpload.multipart) return this.fileUpload.multipart.put(this);
 
       var self = this;
       return this.getPartMd5Digest()
