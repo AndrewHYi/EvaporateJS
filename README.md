@@ -17,6 +17,11 @@ Import `evaporate` in your bundle or load the installed `evaporate.js` directly 
 
 ## Upload with presigned URLs
 
+**Migrating from a signature-only endpoint requires a backend change.** Installing this fork keeps the upstream signer by default. To enable `multipartEndpoint`, make two changes to your application backend.
+
+1. Update your application's signing service to return a complete presigned S3 URL for each requested part. The server that handles the request supplies both the key ID and the signature. The browser sends the file bytes directly to that URL, including any required checksum header.
+2. Implement `/start`, `/complete` and `/abort` alongside `/sign`. This fork also delegates those S3 calls to the server. Point `multipartEndpoint` at the base path for all four routes. [Request and response formats](#implement-the-endpoint)
+
 ```javascript
 const Evaporate = require('evaporate');
 
